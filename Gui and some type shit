@@ -1,0 +1,665 @@
+--[[ 
+Universal Orion UI Script (LocalScript)
+Features:
+- Orion UI load
+- Player tab: WalkSpeed, JumpPower, Infinite Jump, Teleport to player
+- Fly (basic camera-based fly)
+- NoClip toggle
+- ESP (BillboardGui for players + NPCs with HumanoidRootPart)
+- Teleports: to spawn / to players
+- AutoFarm template with game-specific hooks (see 'gameHooks' table)
+- Anti-AFK / Rejoin
+- Settings: UI toggle, destroy UI
+Notes:
+- Run as a LocalScript through your executor.
+- Customize game-specific hooks in 'gameHooks' by PlaceId.
+- Orion library fetched from raw GitHub; if blocked, replace with your own URL.
+--]]
+
+-- CONFIG
+local ORION_URL = "https://raw.githubusercontent.com/shlexware/Orion/main/source" -- change if needed
+local ESP_DISTANCE = 1000 -- max distance to show ESP
+local PLAYER_ESP_ENABLED = true
+local NPC_ESP_ENABLED = false
+
+-- Utility
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local CoreGui = game:GetService("CoreGui")
+local LocalPlayer = Players.LocalPlayer
+local Mouse = LocalPlayer:GetMouse()
+local Character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+
+-- Load Orion
+local Orion
+do
+    local success, lib = pcall(function()
+        return loadstring(game:HttpGet(ORION_URL, true))()
+    end)
+    if not success then
+        warn("Failed to load Orion from URL. Make sure ORION_URL is correct.")
+        return
+    end
+    Orion = lib
+end
+
+-- Create window
+local Window = Orion:MakeWindow({
+    Name = "Universal Script | Orion",
+    HidePremium = true,
+    SaveConfig = true,
+    IntroEnabled = false,
+})
+
+-- Helpers for notifications
+local function notify(title, text, duration)
+    Orion:MakeNotification({
+        Name = title or "Notice",
+        Content = text or "",
+        Image = "",
+        Time = duration or 4
+    })
+end
+
+-- --------- GAME-SPECIFIC HOOKS (customize) ----------
+-- Provide functions for known games by PlaceId to make AutoFarm functional
+local gameHooks = {
+    -- example:
+    -- [12345678] = {
+    --     setup = function(state) end,
+    --     startAutoFarm = function(state) end,
+    --     stopAutoFarm = function(state) end,
+    -- }
+}
+-- You can add entries for games you want to support. See README comments at top.
+
+-- --------- COMMON STATE ----------
+local state = {
+    fly = {enabled = false, speed = 1.5},
+    noclip = false,
+    infiniteJump = false,
+    autospawn = false,
+    autofarm = false,
+    esp = {players = PLAYER_ESP_ENABLED, npcs = NPC_ESP_ENABLED},
+}
+
+-- Re-get character safely
+local function getChar()
+    return LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+end
+
+-- --------- PLAYER TAB ----------
+local PlayerTab = Window:MakeTab({
+    Name = "Player",
+    Icon = "rbxassetid://4483345998",
+    PremiumOnly = false
+})
+
+-- WalkSpeed and JumpPower
+local defaultWalk = 16
+local defaultJump = 50
+do
+    local section = PlayerTab:AddSection({Name = "Movement"})
+
+    section:AddSlider({
+        Name = "WalkSpeed",
+        Min = 8,
+        Max = 200,
+        Default = defaultWalk,
+        Color = Color3.new(1,1,1),
+        Increment = 1,
+        ValueName = "stud/s",
+        Callback = function(val)
+            local c = getChar()
+            if c and c:FindFirstChild("Humanoid") then
+                c.Humanoid.WalkSpeed = val
+            end
+        end
+    })
+
+    section:AddSlider({
+        Name = "JumpPower",
+        Min = 20,
+        Max = 500,
+        Default = defaultJump,
+        Color = Color3.new(1,1,1),
+        Increment = 1,
+        ValueName = "power",
+        Callback = function(val)
+            local c = getChar()
+            if c and c:FindFirstChild("Humanoid") then
+                c.Humanoid.JumpPower = val
+            end
+        end
+    })
+
+    section:AddToggle({
+        Name = "Infinite Jump",
+        Default = false,
+        Callback = function(v)
+            state.infiniteJump = v
+            notify("Infinite Jump", v and "Enabled" or "Disabled")
+        end
+    })
+
+    -- Infinite jump connection
+    UserInputService.JumpRequest:Connect(function()
+        if state.infiniteJump then
+            local char = getChar()
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum then
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            end
+        end
+    end)
+
+    section:AddButton({
+        Name = "Reset to defaults",
+        Callback = function()
+            local c = getChar()
+            if c and c:FindFirstChildOfClass("Humanoid") then
+                c.Humanoid.WalkSpeed = defaultWalk
+                c.Humanoid.JumpPower = defaultJump
+            end
+            notify("Defaults", "WalkSpeed & JumpPower reset")
+        end
+    })
+end
+
+-- Teleport to player
+do
+    local section = PlayerTab:AddSection({Name = "Teleport"})
+    section:AddTextbox({
+        Name = "Player name/partial",
+        Default = "",
+        TextDisappear = true,
+        Callback = function(val)
+            -- nothing here; use button
+        end
+    })
+    section:AddButton({
+        Name = "Teleport to player",
+        Callback = function()
+            local input = (section["Player name/partial"] and section["Player name/partial"].Value) or ""
+            if input == "" then
+                notify("Teleport", "Enter a player name or partial")
+                return
+            end
+            local target
+            for _,pl in pairs(Players:GetPlayers()) do
+                if pl.Name:lower():find(input:lower()) or (pl.DisplayName and pl.DisplayName:lower():find(input:lower())) then
+                    target = pl
+                    break
+                end
+            end
+            if not target then
+                notify("Teleport", "Player not found")
+                return
+            end
+            local char = target.Character
+            if char and char:FindFirstChild("HumanoidRootPart") then
+                local myChar = getChar()
+                if myChar and myChar:FindFirstChild("HumanoidRootPart") then
+                    myChar.HumanoidRootPart.CFrame = char.HumanoidRootPart.CFrame + Vector3.new(0,3,0)
+                    notify("Teleport", "Teleported to "..target.Name)
+                else
+                    notify("Teleport", "Your character not found")
+                end
+            else
+                notify("Teleport", "Target character not ready")
+            end
+        end
+    })
+end
+
+-- --------- FLY feature ----------
+local FlyTab = Window:MakeTab({
+    Name = "Fly",
+    Icon = "rbxassetid://4483345998",
+    PremiumOnly = false
+})
+
+do
+    local section = FlyTab:AddSection({Name = "Flight"})
+
+    section:AddSlider({
+        Name = "Fly Speed",
+        Min = 0.5,
+        Max = 50,
+        Default = state.fly.speed,
+        Increment = 0.1,
+        Callback = function(v) state.fly.speed = v end
+    })
+
+    section:AddToggle({
+        Name = "Enable Fly (F toggle)",
+        Default = false,
+        Callback = function(v)
+            state.fly.enabled = v
+            if v then
+                notify("Fly", "Enabled. Press F to toggle too.")
+            else
+                notify("Fly", "Disabled")
+            end
+        end
+    })
+
+    -- Fly implementation (camera-relative)
+    local flying = false
+    local bodyVel, bodyGyro
+
+    local function startFly()
+        local char = getChar()
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        bodyVel = Instance.new("BodyVelocity")
+        bodyVel.MaxForce = Vector3.new(1e5,1e5,1e5)
+        bodyVel.P = 1250
+        bodyGyro = Instance.new("BodyGyro")
+        bodyGyro.MaxTorque = Vector3.new(4e5,4e5,4e5)
+        bodyGyro.P = 3000
+        bodyVel.Parent = hrp
+        bodyGyro.Parent = hrp
+        flying = true
+        RunService:BindToRenderStep("UniversalFlyUpdate", Enum.RenderPriority.Character.Value, function()
+            if not flying or not state.fly.enabled then return end
+            local cam = workspace.CurrentCamera
+            local dir = Vector3.new(0,0,0)
+            if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir = dir + cam.CFrame.LookVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir = dir - cam.CFrame.LookVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir = dir - cam.CFrame.RightVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir = dir + cam.CFrame.RightVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.E) then dir = dir + Vector3.new(0,1,0) end
+            if UserInputService:IsKeyDown(Enum.KeyCode.Q) then dir = dir - Vector3.new(0,1,0) end
+            dir = dir.Unit
+            if dir ~= dir then dir = Vector3.new(0,0,0) end
+            bodyVel.Velocity = dir * state.fly.speed * 50
+            bodyGyro.CFrame = cam.CFrame
+        end)
+    end
+
+    local function stopFly()
+        RunService:UnbindFromRenderStep("UniversalFlyUpdate")
+        if bodyVel then bodyVel:Destroy(); bodyVel = nil end
+        if bodyGyro then bodyGyro:Destroy(); bodyGyro = nil end
+        flying = false
+    end
+
+    -- Toggle by key F
+    UserInputService.InputBegan:Connect(function(input, gpe)
+        if gpe then return end
+        if input.KeyCode == Enum.KeyCode.F then
+            state.fly.enabled = not state.fly.enabled
+            if state.fly.enabled then startFly() else stopFly() end
+            notify("Fly", state.fly.enabled and "Enabled" or "Disabled")
+        end
+    end)
+
+    -- Connect toggle to UI (watch for enable change)
+    -- We'll bind start/stop to property changes via a simple loop:
+    spawn(function()
+        while true do
+            wait(0.2)
+            if state.fly.enabled and not flying then
+                startFly()
+            elseif not state.fly.enabled and flying then
+                stopFly()
+            end
+        end
+    end)
+end
+
+-- --------- NOCLIP ----------
+do
+    local section = Window:MakeTab({Name = "Misc", Icon = "rbxassetid://6023426915", PremiumOnly = false}):AddSection({Name = "Misc Utilities"})
+    section:AddToggle({
+        Name = "NoClip (Hold Z to toggle while active)",
+        Default = false,
+        Callback = function(v)
+            state.noclip = v
+            notify("NoClip", v and "Enabled" or "Disabled")
+        end
+    })
+
+    UserInputService.InputBegan:Connect(function(inp, gpe)
+        if gpe then return end
+        if inp.KeyCode == Enum.KeyCode.Z and state.noclip then
+            local char = getChar()
+            if char then
+                for _,part in ipairs(char:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        part.CanCollide = false
+                    end
+                end
+                notify("NoClip", "Parts set to CanCollide = false")
+            end
+        end
+    end)
+
+    -- Maintain noclip while active
+    RunService.Stepped:Connect(function()
+        if state.noclip then
+            local char = LocalPlayer.Character
+            if char then
+                for _,p in ipairs(char:GetDescendants()) do
+                    if p:IsA("BasePart") then
+                        p.CanCollide = false
+                    end
+                end
+            end
+        end
+    end)
+end
+
+-- --------- ESP (BillboardGui) ----------
+local espFolder = Instance.new("Folder", workspace)
+espFolder.Name = "UniversalESPFolder"
+
+local createdBillboards = {} -- map Instance -> BillboardGui
+local function makeBillboard(target, text)
+    if not target or not target.Parent then return end
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "UniESP"
+    bb.Adornee = target
+    bb.Size = UDim2.new(0,150,0,40)
+    bb.StudsOffset = Vector3.new(0,2,0)
+    bb.AlwaysOnTop = true
+    local frame = Instance.new("Frame", bb)
+    frame.Size = UDim2.new(1,0,1,0)
+    frame.BackgroundTransparency = 0.35
+    frame.BorderSizePixel = 0
+    local label = Instance.new("TextLabel", frame)
+    label.Size = UDim2.new(1,0,1,0)
+    label.BackgroundTransparency = 1
+    label.Text = text or "ESP"
+    label.TextScaled = true
+    label.TextStrokeTransparency = 0.6
+    label.Font = Enum.Font.SourceSansBold
+    bb.Parent = espFolder
+    return bb
+end
+
+local function updateESP()
+    -- cleanup
+    for inst,gui in pairs(createdBillboards) do
+        if not inst or not inst.Parent then
+            if gui and gui.Parent then gui:Destroy() end
+            createdBillboards[inst] = nil
+        end
+    end
+
+    if state.esp.players then
+        for _,pl in pairs(Players:GetPlayers()) do
+            if pl ~= LocalPlayer and pl.Character and pl.Character:FindFirstChild("HumanoidRootPart") then
+                local hrp = pl.Character.HumanoidRootPart
+                local dist = (hrp.Position - (LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") and LocalPlayer.Character.HumanoidRootPart.Position or hrp.Position)).Magnitude
+                if dist <= ESP_DISTANCE then
+                    if not createdBillboards[hrp] then
+                        createdBillboards[hrp] = makeBillboard(hrp, pl.Name)
+                    end
+                end
+            end
+        end
+    end
+
+    if state.esp.npcs then
+        for _,model in pairs(workspace:GetDescendants()) do
+            if model:IsA("Model") and model:FindFirstChildOfClass("Humanoid") and model:FindFirstChild("HumanoidRootPart") then
+                local hrp = model.HumanoidRootPart
+                if not createdBillboards[hrp] then
+                    createdBillboards[hrp] = makeBillboard(hrp, model.Name)
+                end
+            end
+        end
+    end
+end
+
+-- Toggle ESP via Settings tab (create later)
+local espTab = Window:MakeTab({Name = "ESP", Icon = "rbxassetid://8870900128", PremiumOnly = false})
+do
+    local s = espTab:AddSection({Name = "ESP Options"})
+    s:AddToggle({
+        Name = "Player ESP",
+        Default = state.esp.players,
+        Callback = function(v) state.esp.players = v end
+    })
+    s:AddToggle({
+        Name = "NPC ESP",
+        Default = state.esp.npcs,
+        Callback = function(v) state.esp.npcs = v end
+    })
+    s:AddSlider({
+        Name = "ESP Max Distance",
+        Min = 100,
+        Max = 5000,
+        Default = ESP_DISTANCE,
+        Increment = 50,
+        Callback = function(v) ESP_DISTANCE = v end
+    })
+end
+
+RunService.Heartbeat:Connect(function()
+    updateESP()
+end)
+
+-- --------- AUTO FARM (template + hooks) ----------
+local FarmTab = Window:MakeTab({
+    Name = "AutoFarm",
+    Icon = "rbxassetid://6023426915",
+    PremiumOnly = false
+})
+
+do
+    local section = FarmTab:AddSection({Name = "AutoFarm (Universal Template)"})
+    section:AddLabel("This is a universal template. Install game-specific hooks in the 'gameHooks' table at the top.")
+    section:AddToggle({
+        Name = "Enable AutoFarm",
+        Default = false,
+        Callback = function(v)
+            state.autofarm = v
+            if v then
+                notify("AutoFarm", "Attempting to start auto farm...")
+                local hook = gameHooks[game.PlaceId]
+                if hook and hook.startAutoFarm then
+                    -- allow custom games to run their autofarm
+                    spawn(function() pcall(hook.startAutoFarm, state) end)
+                    notify("AutoFarm", "Started (game-specific)")
+                else
+                    -- Generic fallback: auto-swing tool if equipped (very generic)
+                    spawn(function()
+                        while state.autofarm do
+                            local char = getChar()
+                            local tool = char and char:FindFirstChildOfClass("Tool")
+                            if tool and tool:FindFirstChild("Activate") == nil then
+                                -- attempt to activate via Remote or Tool:Activate; many games won't accept client activation
+                                pcall(function()
+                                    tool:Activate()
+                                end)
+                            end
+                            -- attempt to find nearest NPC with Humanoid and click touch
+                            local nearest, nDist = nil, math.huge
+                            for _,model in pairs(workspace:GetDescendants()) do
+                                if model:IsA("Model") and model:FindFirstChildOfClass("Humanoid") and model:FindFirstChild("HumanoidRootPart") and model ~= char then
+                                    local dist = (model.HumanoidRootPart.Position - char.HumanoidRootPart.Position).Magnitude
+                                    if dist < nDist and dist < 30 then
+                                        nearest = model
+                                        nDist = dist
+                                    end
+                                end
+                            end
+                            if nearest and nearest:FindFirstChild("HumanoidRootPart") then
+                                -- attempt to move to NPC then wait (teleport approach)
+                                pcall(function()
+                                    char.HumanoidRootPart.CFrame = nearest.HumanoidRootPart.CFrame + Vector3.new(0,3,0)
+                                end)
+                            end
+                            wait(0.45)
+                        end
+                    end)
+                    notify("AutoFarm", "Started (generic fallback). For best results add game-specific hook.")
+                end
+            else
+                -- stop
+                local hook = gameHooks[game.PlaceId]
+                if hook and hook.stopAutoFarm then
+                    pcall(hook.stopAutoFarm, state)
+                end
+                notify("AutoFarm", "Stopped")
+            end
+        end
+    })
+    section:AddButton({
+        Name = "Teleport to nearest NPC (helper)",
+        Callback = function()
+            local char = getChar()
+            if not char or not char:FindFirstChild("HumanoidRootPart") then notify("AutoFarm", "Character not ready"); return end
+            local candidate, dist = nil, math.huge
+            for _,model in pairs(workspace:GetDescendants()) do
+                if model:IsA("Model") and model:FindFirstChildOfClass("Humanoid") and model:FindFirstChild("HumanoidRootPart") and model ~= char then
+                    local d = (model.HumanoidRootPart.Position - char.HumanoidRootPart.Position).Magnitude
+                    if d < dist then candidate, dist = model, d end
+                end
+            end
+            if candidate and candidate:FindFirstChild("HumanoidRootPart") then
+                char.HumanoidRootPart.CFrame = candidate.HumanoidRootPart.CFrame + Vector3.new(0,3,0)
+                notify("AutoFarm", "Teleported to "..candidate.Name)
+            else
+                notify("AutoFarm", "No NPC found")
+            end
+        end
+    })
+end
+
+-- --------- ANTI-AFK & REJOIN ----------
+do
+    local s = Window:MakeTab({Name = "Utility", Icon = "rbxassetid://6023426915", PremiumOnly = false}):AddSection({Name = "Session"})
+    s:AddToggle({
+        Name = "Anti-AFK",
+        Default = true,
+        Callback = function(v)
+            -- anti-afk uses VirtualUser
+            if v then
+                local vu = game:GetService("VirtualUser")
+                Players.LocalPlayer.Idled:Connect(function()
+                    vu:ClickButton2(Vector2.new(0,0))
+                end)
+                notify("Anti-AFK", "Enabled")
+            else
+                notify("Anti-AFK", "Disabled")
+            end
+        end
+    })
+
+    s:AddButton({
+        Name = "Rejoin",
+        Callback = function()
+            notify("Rejoin", "Teleporting to same place...")
+            local placeId = game.PlaceId
+            local jobId = game.JobId
+            local TeleportService = game:GetService("TeleportService")
+            pcall(function()
+                TeleportService:Teleport(placeId, LocalPlayer)
+            end)
+        end
+    })
+end
+
+-- --------- SETTINGS, UI ----------
+do
+    local settings = Window:MakeTab({
+        Name = "Settings",
+        Icon = "rbxassetid://6031094678",
+        PremiumOnly = false
+    })
+    local s = settings:AddSection({Name = "UI"})
+    s:AddToggle({
+        Name = "Show/Hide UI (RightControl)",
+        Default = true,
+        Callback = function(v)
+            if v then
+                Window:Show()
+            else
+                Window:Hide()
+            end
+        end
+    })
+    -- bind key
+    UserInputService.InputBegan:Connect(function(input, gpe)
+        if gpe then return end
+        if input.KeyCode == Enum.KeyCode.RightControl then
+            if Window.Visible then Window:Hide() else Window:Show() end
+        end
+    end)
+
+    s:AddButton({
+        Name = "Destroy UI",
+        Callback = function()
+            Orion:Destroy()
+            notify("UI", "Destroyed")
+        end
+    })
+end
+
+-- --------- ADD A FEW EXTRA TOOLS (Search players, Teleports) ----------
+do
+    local t = Window:MakeTab({Name = "Teleports", Icon = "rbxassetid://4483345998", PremiumOnly = false}):AddSection({Name = "Teleport Tools"})
+    t:AddButton({
+        Name = "Teleport to Spawn",
+        Callback = function()
+            local char = getChar()
+            if char and char:FindFirstChild("HumanoidRootPart") then
+                local spawn = workspace:FindFirstChild("SpawnLocation") or workspace:FindFirstChildWhichIsA("SpawnLocation")
+                if spawn and spawn:IsA("BasePart") then
+                    char.HumanoidRootPart.CFrame = spawn.CFrame + Vector3.new(0,3,0)
+                    notify("Teleport", "Teleported to spawn")
+                else
+                    -- fallback to respawn
+                    LocalPlayer:LoadCharacter()
+                    notify("Teleport", "Respawning instead (no spawn found)")
+                end
+            end
+        end
+    })
+    t:AddTextbox({
+        Name = "Teleport to coords (x,y,z)",
+        Default = "",
+        TextDisappear = true,
+        Callback = function(v) end
+    })
+    t:AddButton({
+        Name = "Go to coords",
+        Callback = function()
+            local txt = (t["Teleport to coords (x,y,z)"] and t["Teleport to coords (x,y,z)"].Value) or ""
+            if txt == "" then notify("Teleport", "Enter coordinates like: 0,5,0"); return end
+            local nums = {}
+            for n in txt:gmatch("[^,]+") do nums[#nums+1] = tonumber(n) end
+            if #nums ~= 3 then notify("Teleport", "Invalid coords"); return end
+            local char = getChar()
+            if char and char:FindFirstChild("HumanoidRootPart") then
+                char.HumanoidRootPart.CFrame = CFrame.new(nums[1], nums[2], nums[3])
+                notify("Teleport", "Teleported to coords")
+            end
+        end
+    })
+end
+
+-- --------- GAME HOOK INSTRUCTIONS (print) ----------
+do
+    local s = Window:MakeTab({Name = "Info", Icon = "rbxassetid://4483362458", PremiumOnly = false}):AddSection({Name = "Information"})
+    s:AddLabel("To add game-specific auto-farm or utilities, edit 'gameHooks' at top. Example:")
+    s:AddLabel("gameHooks[PLACEID] = { setup = function(state) ... end, startAutoFarm = function(state) ... end }")
+end
+
+-- Final message
+notify("Universal Script", "Loaded. Open the 'Universal Script | Orion' window to start using features.")
+
+-- Optional: call a game-specific setup if provided
+pcall(function()
+    local hook = gameHooks[game.PlaceId]
+    if hook and hook.setup then pcall(hook.setup, state) end
+end)
+
+-- End of script
